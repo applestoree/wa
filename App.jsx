@@ -745,7 +745,7 @@ const ChatDetailPage = ({
 
               // Gabungkan status dari tabel messages & status_events terbaru
               const latestEvent = msg.meta_message_id ? statusEventsMap[msg.meta_message_id] : null;
-              const resolvedStatus = latestEvent?.status || msg.status;
+              const resolvedStatus = msg.status || latestEvent?.status;
 
               const dateLabel = formatFullDate(msg.message_timestamp || msg.created_at);
               const showDateDivider = dateLabel !== lastDateLabel;
@@ -1121,7 +1121,7 @@ export default function App() {
       const metaIds = messagesRes.data.map((m) => m.meta_message_id).filter(Boolean);
       try {
         const events = await fetchStatusEventsFromSupabase(metaIds);
-        setStatusEvents(events);
+        setStatusEvents((prev) => mergeRowsById(prev, events, ['status_timestamp', 'created_at']));
         setSupabaseStatus({ state: 'connected', error: null });
       } catch (sbErr) {
         setSupabaseStatus({ state: 'disconnected', error: sbErr.message });
@@ -1158,7 +1158,10 @@ export default function App() {
       setDetailOffset(offset + fetched.length);
 
       setContactMessages((prev) => {
-        if (!append) return mergeRowsById([], fetched);
+        if (!append) return mergeRowsById(
+          prev.filter((message) => !deletedMessageIdsRef.current.has(message.id)),
+          fetched.filter((message) => !deletedMessageIdsRef.current.has(message.id))
+        );
         const existingIds = new Set(prev.map((m) => m.id));
         const uniqueOlder = fetched.filter((m) => !existingIds.has(m.id));
         return [...prev, ...uniqueOlder];
@@ -1430,7 +1433,7 @@ export default function App() {
       const latestEvent = lastMessage?.meta_message_id
         ? statusEventsMap[lastMessage.meta_message_id]
         : null;
-      const effectiveStatus = latestEvent?.status || lastMessage?.status || null;
+      const effectiveStatus = lastMessage?.status || latestEvent?.status || null;
 
       const sortTimestamp = new Date(
         lastMessage?.message_timestamp ||
