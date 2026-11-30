@@ -17,6 +17,23 @@ The following versions were observed in the connected project's migration histor
 | `20261130195941` | `enable_public_crud_for_whatsapp_tables` | Missing SQL source |
 | `20261130204533` | `enforce_read_only_whatsapp_tables` | Present: `20261130204533_enforce_read_only_whatsapp_tables.sql` |
 
+## Interactive Schema v1.0 — SQL source recovered
+
+The two Interactive Schema v1.0 tables were applied directly to the connected `apple-trx` project after explicit approval. Their final live definitions were inspected and captured in:
+
+- `20261201010000_create_whatsapp_interactive_schema_v1.sql`
+
+This file creates:
+
+- `public.whatsapp_interactive_presets`
+- `public.whatsapp_message_interactions`
+
+It includes the verified columns, constraints, indexes, RLS policies, and the explicit `anon`/`authenticated` CRUD grants. The second table depends on the pre-existing `public.whatsapp_messages` table.
+
+**Migration tracking note:** the schema was applied through direct SQL before this repository file was committed. This commit records the SQL source in Git; it does not retroactively create a Supabase migration-history entry and does not apply the SQL again to the active project. Do not run this file against the already-provisioned `apple-trx` database as a fresh migration without first reconciling its migration history.
+
+The migration does not modify existing tables, Edge Functions, or Realtime publication membership.
+
 ## Important: do not fabricate migration history
 
 The four missing SQL bodies have **not** been recreated from their names. A migration filename and a migration-history record do not provide enough information to reproduce the exact DDL, constraints, indexes, triggers, policies, grants, or function definitions.
