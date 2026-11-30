@@ -131,26 +131,66 @@ async function persistStatus(db: ReturnType<typeof admin>, item: Record<string, 
   await applyPendingStatuses(db, item.id);
 }
 
+
+type NormalizedInteractiveReply = {
+  interactionType: "button_reply" | "list_reply" | "nfm_reply";
+  selectedId: string | null;
+  selectedTitle: string | null;
+  selectedDescription: string | null;
+  flowName: string | null;
+  responseData: Record<string, unknown>;
+};
+
+function asString(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function normalizeInteractiveReply(message: Record<string, any>): NormalizedInteractiveReply | null {
+  const interactive = message.interactive && typeof message.interactive === "object" ? message.interactive : {};
+
+  if (interactive.button_reply && typeof interactive.button_reply === "object") {
+    const reply = interactive.button_reply;
+    return { interactionType: "button_reply", selectedId: asString(reply.id), selectedTitle: asString(reply.title), selectedDescription: null, flowName: null, responseData: { ...reply } };
+  }
+  if (interactive.list_reply && typeof interactive.list_reply === "object") {
+    const reply = interactive.list_reply;
+    return { interactionType: "list_reply", selectedId: asString(reply.id), selectedTitle: asString(reply.title), selectedDescription: asString(reply.description), flowName: null, responseData: { ...reply } };
+  }
+  if (interactive.nfm_reply && typeof interactive.nfm_reply === "object") {
+    const reply = interactive.nfm_reply;
+    const rawResponse = reply.response_json ?? null;
+    let parsedResponse: unknown = rawResponse;
+    if (typeof rawResponse === "string") {
+      try { parsedResponse = JSON.parse(rawResponse); }
+      catch { parsedResponse = { raw_response_json: rawResponse }; }
+    }
+    const responseData = parsedResponse !== null && typeof parsedResponse === "object" && !Array.isArray(parsedResponse)
+      ? parsedResponse as Record<string, unknown>
+      : parsedResponse === null ? {} : { response_json: parsedResponse };
+    return { interactionType: "nfm_reply", selectedId: null, selectedTitle: null, selectedDescription: null, flowName: asString(reply.name), responseData };
+  }
+  // Template quick-reply callbacks use message.type="button".
+  if (message.type === "button" && message.button && typeof message.button === "object") {
+    const reply = message.button;
+    return { interactionType: "button_reply", selectedId: asString(reply.payload), selectedTitle: asString(reply.text), selectedDescription: null, flowName: null, responseData: { ...reply } };
+  }
+  return null;
+}
+
 async function persistMessage(db: ReturnType<typeof admin>, message: Record<string, any>, profileName?: string) {
-  if (typeof message.id !== "string" || !message.id || typeof message.from !== "string" || !message.from) return;
+  if (typeof message.id !== "string" || !message.id || typeof message.from !== "string" || !message.from) return null;
+
   const timestamp = unixTime(message.timestamp);
   const contactId = await upsertContact(db, message.from, profileName, timestamp);
   const type = typeof message.type === "string" ? message.type : "unknown";
-  const interactive = message.interactive && typeof message.interactive === "object" ? message.interactive : {};
-  let interactiveReply: Record<string, unknown> | null = null;
+  const normalizedReply = normalizeInteractiveReply(message);
   let normalizedText: string | null = type === "text" && typeof message.text?.body === "string" ? message.text.body.slice(0, 10000) : null;
-  if (interactive.button_reply && typeof interactive.button_reply === "object") {
-    interactiveReply = { subtype: "button_reply", id: interactive.button_reply.id ?? null, title: interactive.button_reply.title ?? null };
-    normalizedText = typeof interactive.button_reply.title === "string" ? interactive.button_reply.title.slice(0, 10000) : normalizedText;
-  } else if (interactive.list_reply && typeof interactive.list_reply === "object") {
-    interactiveReply = { subtype: "list_reply", id: interactive.list_reply.id ?? null, title: interactive.list_reply.title ?? null, description: interactive.list_reply.description ?? null };
-    normalizedText = typeof interactive.list_reply.title === "string" ? interactive.list_reply.title.slice(0, 10000) : normalizedText;
-  } else if (interactive.nfm_reply && typeof interactive.nfm_reply === "object") {
-    let responseJson: unknown = interactive.nfm_reply.response_json ?? null;
-    if (typeof responseJson === "string") { try { responseJson = JSON.parse(responseJson); } catch { /* keep raw response */ } }
-    interactiveReply = { subtype: "nfm_reply", name: interactive.nfm_reply.name ?? null, response_json: responseJson };
-    normalizedText = typeof interactive.nfm_reply.response_json === "string" ? interactive.nfm_reply.response_json.slice(0, 10000) : normalizedText;
+
+  if (normalizedReply?.selectedTitle) normalizedText = normalizedReply.selectedTitle.slice(0, 10000);
+  else if (normalizedReply?.interactionType === "nfm_reply" && typeof message.interactive?.nfm_reply?.response_json === "string") {
+    normalizedText = message.interactive.nfm_reply.response_json.slice(0, 10000);
   }
+
   const row = {
     contact_id: contactId,
     meta_message_id: message.id,
@@ -161,12 +201,60 @@ async function persistMessage(db: ReturnType<typeof admin>, message: Record<stri
     status: "received",
     message_timestamp: timestamp,
     media_id: mediaId(message),
-    meta_payload: interactiveReply ? { ...message, _normalized: { interactive_reply: interactiveReply } } : message,
+    meta_payload: normalizedReply ? {
+      ...message,
+      _normalized: {
+        interactive_reply: {
+          subtype: normalizedReply.interactionType,
+          id: normalizedReply.selectedId,
+          title: normalizedReply.selectedTitle,
+          ...(normalizedReply.selectedDescription ? { description: normalizedReply.selectedDescription } : {}),
+          ...(normalizedReply.flowName ? { name: normalizedReply.flowName } : {}),
+          ...(normalizedReply.interactionType === "nfm_reply" ? { response_json: normalizedReply.responseData } : {}),
+        },
+      },
+    } : message,
     updated_at: new Date().toISOString(),
   };
-  const { error } = await db.from("whatsapp_messages").insert(row);
-  if (error && error.code !== "23505") throw error;
+
+  const { data: inserted, error: insertError } = await db.from("whatsapp_messages").insert(row).select("id").single();
+  let localMessageId: string | null = inserted?.id ?? null;
+  if (insertError) {
+    if (insertError.code !== "23505") throw insertError;
+    const { data: existing, error: findError } = await db.from("whatsapp_messages")
+      .select("id").eq("meta_message_id", message.id).maybeSingle();
+    if (findError) throw findError;
+    localMessageId = existing?.id ?? null;
+  }
+  if (!localMessageId) throw new Error("Inbound WhatsApp message was not persisted or resolved.");
+
+  if (normalizedReply) {
+    let contextMessageId: string | null = null;
+    const contextMetaMessageId = typeof message.context?.id === "string" && message.context.id ? message.context.id : null;
+    if (contextMetaMessageId) {
+      const { data: contextMessage, error: contextError } = await db.from("whatsapp_messages")
+        .select("id").eq("meta_message_id", contextMetaMessageId).maybeSingle();
+      if (contextError) throw contextError;
+      contextMessageId = contextMessage?.id ?? null;
+    }
+
+    const interactionRow = {
+      message_id: localMessageId,
+      context_message_id: contextMessageId,
+      interaction_type: normalizedReply.interactionType,
+      selected_id: normalizedReply.selectedId,
+      selected_title: normalizedReply.selectedTitle,
+      selected_description: normalizedReply.selectedDescription,
+      flow_name: normalizedReply.flowName,
+      response_data: normalizedReply.responseData,
+    };
+    const { error: interactionError } = await db.from("whatsapp_message_interactions").insert(interactionRow);
+    // Duplicate message_id means this inbound webhook retry was already persisted.
+    if (interactionError && interactionError.code !== "23505") throw interactionError;
+  }
+
   await applyPendingStatuses(db, message.id);
+  return localMessageId;
 }
 
 async function processWebhook(payload: Record<string, any>) {
