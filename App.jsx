@@ -715,7 +715,7 @@ const ChatDetailPage = ({
   const [flowMessageVersion, setFlowMessageVersion] = useState('3');
   const [flowCta, setFlowCta] = useState('Mulai');
   const [interactiveSendError, setInteractiveSendError] = useState(null);
-  const interactiveAttemptRef = useRef(null);
+  const interactiveAttemptRef = useRef({});
   const [sendError, setSendError] = useState(null);
   const [sendNotice, setSendNotice] = useState(null);
   const sendAttemptRef = useRef(null);
@@ -766,7 +766,8 @@ const ChatDetailPage = ({
     event.preventDefault();
     if (isSending || !onSendInteractive) return;
 
-    const idempotencyKey = interactiveAttemptRef.current?.key || (
+    const existingInteractiveAttempt = interactiveAttemptRef.current[contact?.id];
+    const idempotencyKey = existingInteractiveAttempt?.key || (
       typeof crypto !== 'undefined' && crypto.randomUUID
         ? crypto.randomUUID()
         : `wa-interactive-${Date.now()}-${Math.random().toString(36).slice(2)}`
@@ -819,16 +820,16 @@ const ChatDetailPage = ({
       if (interactiveFooter.trim()) interactive.footer = { text: interactiveFooter.trim() };
       const payload = { type: 'interactive', payload: interactive };
       const fingerprint = JSON.stringify(payload);
-      if (interactiveAttemptRef.current && interactiveAttemptRef.current.fingerprint !== fingerprint) {
+      if (existingInteractiveAttempt && existingInteractiveAttempt.fingerprint !== fingerprint) {
         setInteractiveSendError('Pengiriman sebelumnya belum dapat dipastikan. Kirim ulang payload yang sama terlebih dahulu.');
         return;
       }
 
-      interactiveAttemptRef.current = { key: idempotencyKey, fingerprint };
+      interactiveAttemptRef.current[contact.id] = { key: idempotencyKey, fingerprint };
       setInteractiveSendError(null);
       const result = await onSendInteractive(payload, idempotencyKey);
       if (result?.ok) {
-        interactiveAttemptRef.current = null;
+        delete interactiveAttemptRef.current[contact.id];
         setInteractiveBody('');
         setInteractiveHeader('');
         setInteractiveFooter('');
@@ -836,7 +837,7 @@ const ChatDetailPage = ({
           ? 'Permintaan sebelumnya sudah tercatat. Tidak ada pesan duplikat yang dikirim.'
           : null);
       } else {
-        if (result?.retryable === false) interactiveAttemptRef.current = null;
+        if (result?.retryable === false) delete interactiveAttemptRef.current[contact.id];
         setInteractiveSendError(result?.error || 'Pesan interaktif belum berhasil dikirim.');
       }
     } catch (error) {
@@ -1059,7 +1060,7 @@ const ChatDetailPage = ({
             )}
             <input value={interactiveFooter} onChange={(event) => setInteractiveFooter(event.target.value)} maxLength={60} placeholder="Footer (opsional, maks. 60 karakter)" className="w-full rounded-lg border border-gray-200 px-3 py-2 text-xs" />
             {interactiveSendError && <div role="alert" className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800">{interactiveSendError}</div>}
-            <button type="submit" disabled={isSending || (!!interactiveAttemptRef.current && !interactiveSendError)} className="w-full rounded-full bg-[#008069] px-4 py-2.5 text-xs font-semibold text-white disabled:opacity-40">
+            <button type="submit" disabled={isSending || (!!interactiveAttemptRef.current[contact.id] && !interactiveSendError)} className="w-full rounded-full bg-[#008069] px-4 py-2.5 text-xs font-semibold text-white disabled:opacity-40">
               {isSending ? 'Mengirim...' : 'Kirim Pesan Interaktif'}
             </button>
             <p className="text-[10px] text-gray-500">Struktur tombol, rows, dan product_items diisi sebagai JSON sesuai format WhatsApp Cloud API.</p>
