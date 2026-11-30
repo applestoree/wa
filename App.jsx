@@ -613,7 +613,9 @@ const ChatDetailPage = ({
   loadingMore,
   onLoadMore,
   onSendMessage,
-  isSending
+  isSending,
+  pendingSendAttempt,
+  onPendingSendAttemptChange
 }) => {
   const bottomRef = useRef(null);
   const initialScrollDone = useRef(false);
@@ -623,10 +625,10 @@ const ChatDetailPage = ({
   const sendAttemptRef = useRef(null);
 
   useEffect(() => {
-    setDraft('');
+    setDraft(pendingSendAttempt?.text || '');
     setSendError(null);
     setSendNotice(null);
-    sendAttemptRef.current = null;
+    sendAttemptRef.current = pendingSendAttempt || null;
   }, [contact?.id]);
 
   const handleSend = async (event) => {
@@ -644,7 +646,9 @@ const ChatDetailPage = ({
         ? crypto.randomUUID()
         : `wa-${Date.now()}-${Math.random().toString(36).slice(2)}`
     );
-    sendAttemptRef.current = { text, key: idempotencyKey };
+    const attempt = { text, key: idempotencyKey };
+    sendAttemptRef.current = attempt;
+    onPendingSendAttemptChange?.(attempt);
     const result = await onSendMessage(text, idempotencyKey);
     if (result?.ok) {
       setDraft('');
@@ -652,8 +656,12 @@ const ChatDetailPage = ({
         ? "Permintaan sebelumnya sudah tercatat. Tidak ada pesan duplikat yang dikirim."
         : null);
       sendAttemptRef.current = null;
+      onPendingSendAttemptChange?.(null);
     } else {
-      if (result?.retryable === false) sendAttemptRef.current = null;
+      if (result?.retryable === false) {
+        sendAttemptRef.current = null;
+        onPendingSendAttemptChange?.(null);
+      }
       setSendError(result?.error || "Pesan belum berhasil dikirim.");
     }
   };
@@ -1046,6 +1054,7 @@ export default function App() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState(null);
   const [isSendingMessage, setIsSendingMessage] = useState(false);
+  const [pendingSendAttempts, setPendingSendAttempts] = useState({});
 
   // Connection & Realtime Diagnostics States
   const [supabaseStatus, setSupabaseStatus] = useState({ state: 'checking', error: null });
@@ -1554,6 +1563,13 @@ export default function App() {
               statusEventsMap={statusEventsMap}
               onSendMessage={handleSendText}
               isSending={isSendingMessage}
+              pendingSendAttempt={pendingSendAttempts[selectedContact.id] || null}
+              onPendingSendAttemptChange={(attempt) => setPendingSendAttempts((prev) => {
+                const next = { ...prev };
+                if (attempt) next[selectedContact.id] = attempt;
+                else delete next[selectedContact.id];
+                return next;
+              })}
               loading={detailLoading}
               error={detailError}
               onRetry={() => loadContactMessages(selectedContact.id, 0, false)}
