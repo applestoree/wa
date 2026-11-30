@@ -45,7 +45,7 @@ Tracked function directories:
 - `supabase/functions/whatsapp-messages`
 - `supabase/functions/whatsapp-api-request-mcp`
 
-The source files are tracked in GitHub. Their current contents were synchronized with the deployed function source during the 2026-12-01 repository audit. This confirms source parity at that time; it does not mean the functions were redeployed.
+The source files are tracked in GitHub. On 2026-12-01, `supabase/functions/whatsapp-webhook/index.ts` was synchronized byte-for-byte with the active deployed `whatsapp-webhook` version 10 (`verify_jwt = false`). The other two function sources remain tracked as previously audited. A repository commit records source; it does not deploy or change the active functions.
 
 All three functions are configured with `verify_jwt = false`. This is an observed compatibility setting, not a recommendation that public write-capable endpoints are safe. Review the function source and threat model before exposing a reconstructed environment.
 
