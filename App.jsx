@@ -33,8 +33,8 @@ import {
 const SUPABASE_URL = "https://kvqukqlyzhokwmkyntad.supabase.co";
 const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_814_KiLbAIS9at8ni-fnlg_SdSlrdfd";
 const EDGE_FUNCTION_URL = `${SUPABASE_URL}/functions/v1/whatsapp-messages`;
-const SUPABASE_CDN_URL = "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.57.0/dist/umd/supabase.min.js";
-const APP_VERSION = "1.0.2";
+const SUPABASE_CDN_URL = "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.2/dist/umd/supabase.min.js";
+const APP_VERSION = "1.0.3";
 
 const API_HEADERS = {
   apikey: SUPABASE_PUBLISHABLE_KEY,
@@ -875,6 +875,9 @@ const SettingsPage = ({
   supabaseStatus,
   edgeStatus,
   realtimeStatus,
+  realtimeError,
+  reconnectAttempt,
+  onReconnectRealtime,
   onRunDiagnostics,
   isChecking,
   counts
@@ -888,7 +891,7 @@ const SettingsPage = ({
         </span>
       );
     }
-    if (status === 'connecting' || status === 'checking') {
+    if (status === 'connecting' || status === 'checking' || status === 'CONNECTING' || status === 'RECONNECTING' || status === 'TIMED_OUT') {
       return (
         <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium bg-amber-100 text-amber-800">
           Memeriksa...
@@ -985,6 +988,30 @@ const SettingsPage = ({
             {getStatusBadge(realtimeStatus)}
           </div>
         </div>
+        {realtimeError && (
+          <div role="alert" className="mx-4 mb-4 rounded-xl border border-red-200 bg-red-50 p-3 text-xs text-red-800">
+            <p className="font-semibold">Detail error Realtime ({realtimeError.status})</p>
+            <p className="mt-1 break-words">{realtimeError.message}</p>
+            {realtimeError.details && (
+              <pre className="mt-2 max-h-28 overflow-auto whitespace-pre-wrap break-words text-[10px]">
+                {JSON.stringify(realtimeError.details, null, 2)}
+              </pre>
+            )}
+          </div>
+        )}
+        <div className="px-4 pb-4 flex items-center justify-between gap-3">
+          <p className="text-[11px] text-gray-500">
+            {reconnectAttempt > 0 ? `Percobaan reconnect: ${reconnectAttempt}/8` : 'Koneksi dipantau otomatis'}
+          </p>
+          {realtimeStatus !== 'SUBSCRIBED' && (
+            <button
+              onClick={onReconnectRealtime}
+              className="rounded-full bg-[#008069] px-3 py-2 text-xs font-semibold text-white active:scale-95"
+            >
+              Hubungkan Ulang
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Data Summary */}
@@ -1060,6 +1087,8 @@ export default function App() {
   const [supabaseStatus, setSupabaseStatus] = useState({ state: 'checking', error: null });
   const [edgeStatus, setEdgeStatus] = useState({ state: 'checking', latency: null, error: null });
   const [realtimeStatus, setRealtimeStatus] = useState('CONNECTING');
+  const [realtimeError, setRealtimeError] = useState(null);
+  const [reconnectAttempt, setReconnectAttempt] = useState(0);
   const [isCheckingDiagnostics, setIsCheckingDiagnostics] = useState(false);
 
   // Ref untuk mengakses selectedContact terbaru di dalam callback Realtime tanpa re-subscribe
@@ -1067,6 +1096,7 @@ export default function App() {
   const detailRequestRef = useRef(0);
   const deletedContactIdsRef = useRef(new Set());
   const deletedMessageIdsRef = useRef(new Set());
+  const reconnectRealtimeRef = useRef(null);
   useEffect(() => {
     selectedContactRef.current = selectedContact;
   }, [selectedContact]);
@@ -1261,22 +1291,98 @@ export default function App() {
   }, [selectedContact?.id, loadContactMessages]);
 
   // --------------------------------------------------------------------------
-  // D. SUPABASE REALTIME SUBSCRIPTION (3 TABLES: INSERT, UPDATE, DELETE)
+  // D. SUPABASE REALTIME LIFECYCLE (3 TABLES + DIAGNOSTICS + RECOVERY)
   // --------------------------------------------------------------------------
   useEffect(() => {
     let isMounted = true;
     let activeChannel = null;
     let activeClient = null;
+    let reconnectTimer = null;
+    let retryAttempt = 0;
+    let generation = 0;
+    let isConnecting = false;
+    let hasConnectedOnce = false;
+    let lastStatus = 'CONNECTING';
 
-    const initRealtime = async () => {
+    const clearReconnectTimer = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+    };
+
+    const getErrorDetails = (error) => {
+      if (!error) return null;
+      return {
+        name: error.name || null,
+        message: error.message || String(error),
+        code: error.code || null,
+        details: error.details || null,
+        hint: error.hint || null,
+        cause: error.cause ? (error.cause.message || String(error.cause)) : null
+      };
+    };
+
+    const scheduleReconnect = (status, error, currentGeneration) => {
+      if (!isMounted || currentGeneration !== generation) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        lastStatus = 'OFFLINE';
+        setRealtimeStatus('OFFLINE');
+        return;
+      }
+      if (reconnectTimer !== null) return;
+      if (retryAttempt >= 8) {
+        lastStatus = 'RECONNECT_REQUIRED';
+        setRealtimeStatus('RECONNECT_REQUIRED');
+        console.error('[WhatsApp Realtime] Automatic reconnect limit reached.', {
+          status, error, attempts: retryAttempt
+        });
+        return;
+      }
+
+      retryAttempt += 1;
+      setReconnectAttempt(retryAttempt);
+      const delay = Math.min(1000 * (2 ** (retryAttempt - 1)), 30000);
+      lastStatus = 'RECONNECTING';
+      setRealtimeStatus('RECONNECTING');
+      console.warn('[WhatsApp Realtime] Scheduling reconnect.', {
+        status, error, attempt: retryAttempt, delay
+      });
+
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        connectRealtime();
+      }, delay);
+    };
+
+    const connectRealtime = async (manual = false) => {
+      if (!isMounted || isConnecting) return;
+      isConnecting = true;
+      if (manual) {
+        retryAttempt = 0;
+        setReconnectAttempt(0);
+        setRealtimeError(null);
+        clearReconnectTimer();
+      }
+
+      const currentGeneration = ++generation;
+      lastStatus = 'CONNECTING';
+      setRealtimeStatus('CONNECTING');
+
       try {
         const supabase = await getSupabaseClient();
-        if (!isMounted) return;
+        if (!isMounted || currentGeneration !== generation) return;
         activeClient = supabase;
+
+        if (activeChannel) {
+          const previousChannel = activeChannel;
+          activeChannel = null;
+          await supabase.removeChannel(previousChannel);
+          if (!isMounted || currentGeneration !== generation) return;
+        }
 
         const channel = supabase
           .channel('whatsapp-realtime-monitor')
-          // 1. Table: whatsapp_contact
           .on(
             'postgres_changes',
             { event: '*', schema: 'public', table: 'whatsapp_contact' },
@@ -1284,31 +1390,27 @@ export default function App() {
               const { eventType, new: newRow, old: oldRow } = payload;
               if (eventType === 'INSERT' && newRow) deletedContactIdsRef.current.delete(newRow.id);
               if (eventType === 'DELETE' && oldRow) deletedContactIdsRef.current.add(oldRow.id);
-
               setContacts((prev) => {
                 if (eventType === 'INSERT' && newRow) {
-                  if (prev.some((c) => c.id === newRow.id)) return prev;
+                  if (prev.some((contact) => contact.id === newRow.id)) return prev;
                   return [newRow, ...prev];
                 }
                 if (eventType === 'UPDATE' && newRow) {
-                  return prev.map((c) => (c.id === newRow.id ? { ...c, ...newRow } : c));
+                  return prev.map((contact) => contact.id === newRow.id ? { ...contact, ...newRow } : contact);
                 }
                 if (eventType === 'DELETE' && oldRow) {
-                  return prev.filter((c) => c.id !== oldRow.id);
+                  return prev.filter((contact) => contact.id !== oldRow.id);
                 }
                 return prev;
               });
-
-              // Perbarui header kontak jika sedang dibuka
               if (eventType === 'UPDATE' && newRow && selectedContactRef.current?.id === newRow.id) {
-                setSelectedContact((prev) => (prev ? { ...prev, ...newRow } : prev));
+                setSelectedContact((prev) => prev ? { ...prev, ...newRow } : prev);
               }
               if (eventType === 'DELETE' && oldRow && selectedContactRef.current?.id === oldRow.id) {
                 setSelectedContact(null);
               }
             }
           )
-          // 2. Table: whatsapp_messages
           .on(
             'postgres_changes',
             { event: '*', schema: 'public', table: 'whatsapp_messages' },
@@ -1317,88 +1419,162 @@ export default function App() {
               if (eventType === 'INSERT' && newRow) deletedMessageIdsRef.current.delete(newRow.id);
               if (eventType === 'DELETE' && oldRow) deletedMessageIdsRef.current.add(oldRow.id);
 
-              // Update global recentMessages untuk daftar percakapan
               setRecentMessages((prev) => {
                 if (eventType === 'INSERT' && newRow) {
-                  if (prev.some((m) => m.id === newRow.id)) return prev;
+                  if (prev.some((message) => message.id === newRow.id)) return prev;
                   return [newRow, ...prev];
                 }
                 if (eventType === 'UPDATE' && newRow) {
-                  return prev.map((m) => (m.id === newRow.id ? { ...m, ...newRow } : m));
+                  return prev.map((message) => message.id === newRow.id ? { ...message, ...newRow } : message);
                 }
                 if (eventType === 'DELETE' && oldRow) {
-                  return prev.filter((m) => m.id !== oldRow.id);
+                  return prev.filter((message) => message.id !== oldRow.id);
                 }
                 return prev;
               });
 
-              // Update contactMessages jika pesan milik kontak yang sedang aktif dibuka
               const activeContactId = selectedContactRef.current?.id;
               if (activeContactId) {
                 if (eventType === 'INSERT' && newRow && newRow.contact_id === activeContactId) {
-                  setContactMessages((prev) => {
-                    if (prev.some((m) => m.id === newRow.id)) return prev;
-                    return [...prev, newRow];
-                  });
+                  setContactMessages((prev) => prev.some((message) => message.id === newRow.id) ? prev : [...prev, newRow]);
                 } else if (eventType === 'UPDATE' && newRow && newRow.contact_id === activeContactId) {
-                  setContactMessages((prev) =>
-                    prev.map((m) => (m.id === newRow.id ? { ...m, ...newRow } : m))
-                  );
+                  setContactMessages((prev) => prev.map((message) =>
+                    message.id === newRow.id ? { ...message, ...newRow } : message
+                  ));
                 } else if (eventType === 'DELETE' && oldRow) {
-                  setContactMessages((prev) => prev.filter((m) => m.id !== oldRow.id));
+                  setContactMessages((prev) => prev.filter((message) => message.id !== oldRow.id));
                 }
               }
             }
           )
-          // 3. Table: whatsapp_message_status_events
           .on(
             'postgres_changes',
             { event: '*', schema: 'public', table: 'whatsapp_message_status_events' },
             (payload) => {
               const { eventType, new: newRow, old: oldRow } = payload;
-
               setStatusEvents((prev) => {
                 if (eventType === 'INSERT' && newRow) {
-                  if (prev.some((e) => e.id === newRow.id)) return prev;
-                  return [newRow, ...prev];
+                  return prev.some((event) => event.id === newRow.id) ? prev : [newRow, ...prev];
                 }
                 if (eventType === 'UPDATE' && newRow) {
-                  return prev.map((e) => (e.id === newRow.id ? { ...e, ...newRow } : e));
+                  return prev.map((event) => event.id === newRow.id ? { ...event, ...newRow } : event);
                 }
                 if (eventType === 'DELETE' && oldRow) {
-                  return prev.filter((e) => e.id !== oldRow.id);
+                  return prev.filter((event) => event.id !== oldRow.id);
                 }
                 return prev;
               });
             }
-          )
-          .subscribe((status) => {
-            if (!isMounted) return;
-            setRealtimeStatus(status);
-            if (status === 'SUBSCRIBED') {
-              setSupabaseStatus((prev) => ({ ...prev, state: 'connected' }));
-            }
-          });
+          );
 
         activeChannel = channel;
-      } catch (err) {
-        if (isMounted) {
-          setRealtimeStatus('CHANNEL_ERROR');
-          setSupabaseStatus({ state: 'disconnected', error: err.message });
-        }
+        channel.subscribe((status, error) => {
+          if (!isMounted || currentGeneration !== generation) return;
+          lastStatus = status;
+          const details = getErrorDetails(error);
+          console.info('[WhatsApp Realtime] Subscription status.', {
+            status,
+            error: details,
+            channel: 'whatsapp-realtime-monitor',
+            attempt: retryAttempt
+          });
+          setRealtimeStatus(status);
+
+          if (status === 'SUBSCRIBED') {
+            clearReconnectTimer();
+            retryAttempt = 0;
+            setReconnectAttempt(0);
+            setRealtimeError(null);
+            if (hasConnectedOnce) {
+              const selectedId = selectedContactRef.current?.id;
+              Promise.allSettled([
+                loadInitialData(),
+                selectedId ? loadContactMessages(selectedId, 0, false) : Promise.resolve()
+              ]).then((results) => {
+                if (isMounted && currentGeneration === generation) {
+                  const failures = results.filter((result) => result.status === 'rejected');
+                  if (failures.length) console.warn('[WhatsApp Realtime] Resync failures.', failures);
+                }
+              });
+            }
+            hasConnectedOnce = true;
+            return;
+          }
+
+          if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+            setRealtimeError({
+              status,
+              message: details?.message || `Realtime subscription status: ${status}`,
+              details
+            });
+            scheduleReconnect(status, error, currentGeneration);
+          }
+        });
+      } catch (error) {
+        if (!isMounted || currentGeneration !== generation) return;
+        const details = getErrorDetails(error);
+        const message = details?.message || 'Gagal menginisialisasi Supabase Realtime.';
+        lastStatus = 'CHANNEL_ERROR';
+        setRealtimeStatus('CHANNEL_ERROR');
+        setRealtimeError({ status: 'CHANNEL_ERROR', message, details });
+        console.error('[WhatsApp Realtime] Initialization failed.', error);
+        scheduleReconnect('CHANNEL_ERROR', error, currentGeneration);
+      } finally {
+        isConnecting = false;
       }
     };
 
-    initRealtime();
+    const handleOnline = () => {
+      if (lastStatus !== 'SUBSCRIBED') connectRealtime(true);
+    };
+    const handleOffline = () => {
+      clearReconnectTimer();
+      lastStatus = 'OFFLINE';
+      setRealtimeStatus('OFFLINE');
+      setRealtimeError({
+        status: 'OFFLINE',
+        message: 'Browser sedang offline. Realtime akan mencoba tersambung saat jaringan pulih.',
+        details: null
+      });
+    };
 
-    // Cleanup subscription saat unmount untuk mencegah duplikasi
+    reconnectRealtimeRef.current = (manual = false) => {
+      if (manual) {
+        retryAttempt = 0;
+        setReconnectAttempt(0);
+      }
+      clearReconnectTimer();
+      connectRealtime(manual);
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    connectRealtime();
+
     return () => {
       isMounted = false;
+      generation += 1;
+      clearReconnectTimer();
+      reconnectRealtimeRef.current = null;
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
       if (activeClient && activeChannel) {
-        activeClient.removeChannel(activeChannel);
+        const channelToRemove = activeChannel;
+        activeChannel = null;
+        activeClient.removeChannel(channelToRemove);
       }
     };
+  }, [loadInitialData, loadContactMessages]);
+
+  const handleReconnectRealtime = useCallback(() => {
+    if (reconnectRealtimeRef.current) reconnectRealtimeRef.current(true);
   }, []);
+
+  const handleRefresh = useCallback(() => {
+    loadInitialData();
+    runDiagnostics();
+    if (realtimeStatus !== 'SUBSCRIBED') handleReconnectRealtime();
+  }, [loadInitialData, runDiagnostics, realtimeStatus, handleReconnectRealtime]);
 
   // --------------------------------------------------------------------------
   // E. DERIVED STATE: STATUS EVENTS MAP & SORTED CONVERSATIONS
@@ -1518,16 +1694,13 @@ export default function App() {
                     }`}
                   />
                   <span>
-                    {realtimeStatus === 'SUBSCRIBED' ? 'Realtime Aktif' : 'Menghubungkan...'}
+                    {realtimeStatus === 'SUBSCRIBED' ? 'Realtime Aktif' : realtimeStatus === 'OFFLINE' ? 'Offline' : realtimeStatus === 'RECONNECT_REQUIRED' ? 'Perlu Hubungkan Ulang' : realtimeStatus === 'RECONNECTING' ? 'Menghubungkan Ulang...' : 'Menghubungkan...'}
                   </span>
                 </p>
               </div>
 
               <button
-                onClick={() => {
-                  loadInitialData();
-                  runDiagnostics();
-                }}
+                onClick={handleRefresh}
                 className="p-2 rounded-full hover:bg-white/10 active:bg-white/20 transition-colors"
                 title="Segarkan Data"
               >
@@ -1584,6 +1757,9 @@ export default function App() {
               supabaseStatus={supabaseStatus}
               edgeStatus={edgeStatus}
               realtimeStatus={realtimeStatus}
+              realtimeError={realtimeError}
+              reconnectAttempt={reconnectAttempt}
+              onReconnectRealtime={handleReconnectRealtime}
               onRunDiagnostics={runDiagnostics}
               isChecking={isCheckingDiagnostics}
               counts={{
