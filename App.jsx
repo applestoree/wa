@@ -1270,10 +1270,11 @@ export default function App() {
             { event: '*', schema: 'public', table: 'whatsapp_contact' },
             (payload) => {
               const { eventType, new: newRow, old: oldRow } = payload;
+              if (eventType === 'INSERT' && newRow) deletedContactIdsRef.current.delete(newRow.id);
+              if (eventType === 'DELETE' && oldRow) deletedContactIdsRef.current.add(oldRow.id);
 
               setContacts((prev) => {
                 if (eventType === 'INSERT' && newRow) {
-                  deletedContactIdsRef.current.delete(newRow.id);
                   if (prev.some((c) => c.id === newRow.id)) return prev;
                   return [newRow, ...prev];
                 }
@@ -1281,7 +1282,6 @@ export default function App() {
                   return prev.map((c) => (c.id === newRow.id ? { ...c, ...newRow } : c));
                 }
                 if (eventType === 'DELETE' && oldRow) {
-                  deletedContactIdsRef.current.add(oldRow.id);
                   return prev.filter((c) => c.id !== oldRow.id);
                 }
                 return prev;
@@ -1302,11 +1302,12 @@ export default function App() {
             { event: '*', schema: 'public', table: 'whatsapp_messages' },
             (payload) => {
               const { eventType, new: newRow, old: oldRow } = payload;
+              if (eventType === 'INSERT' && newRow) deletedMessageIdsRef.current.delete(newRow.id);
+              if (eventType === 'DELETE' && oldRow) deletedMessageIdsRef.current.add(oldRow.id);
 
               // Update global recentMessages untuk daftar percakapan
               setRecentMessages((prev) => {
                 if (eventType === 'INSERT' && newRow) {
-                  deletedMessageIdsRef.current.delete(newRow.id);
                   if (prev.some((m) => m.id === newRow.id)) return prev;
                   return [newRow, ...prev];
                 }
@@ -1314,7 +1315,6 @@ export default function App() {
                   return prev.map((m) => (m.id === newRow.id ? { ...m, ...newRow } : m));
                 }
                 if (eventType === 'DELETE' && oldRow) {
-                  deletedMessageIdsRef.current.add(oldRow.id);
                   return prev.filter((m) => m.id !== oldRow.id);
                 }
                 return prev;
