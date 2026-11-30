@@ -1106,6 +1106,7 @@ const ChatDetailPage = ({
         </form>
         )}
       </div>
+    </div>
   );
 };
 
