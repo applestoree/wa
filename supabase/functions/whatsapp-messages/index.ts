@@ -69,6 +69,50 @@ async function upsertContact(db: ReturnType<typeof admin>, waId: string, profile
   return data;
 }
 
+
+function requireTextObject(value: unknown, label: string, max = 1024) {
+  if (!isObject(value) || typeof value.text !== "string" || !value.text.trim() || value.text.length > max) throw new Error(label + " must contain text of 1-" + max + " characters.");
+}
+function validateInteractive(content: Record<string, any>) {
+  const subtype = content.type, action = content.action;
+  if (!["button", "list", "product", "product_list", "flow"].includes(subtype)) throw new Error("Unsupported interactive subtype. Supported: button, list, product, product_list, flow.");
+  if (!isObject(action)) throw new Error("Interactive action must be an object.");
+  if (content.body !== undefined) requireTextObject(content.body, "Interactive body");
+  else if (subtype !== "flow") throw new Error("Interactive body is required.");
+  if (content.footer !== undefined) requireTextObject(content.footer, "Interactive footer", 60);
+  if (subtype === "button") {
+    if (!Array.isArray(action.buttons) || action.buttons.length < 1 || action.buttons.length > 3) throw new Error("Reply Buttons require 1-3 buttons.");
+    for (const b of action.buttons) if (!isObject(b) || b.type !== "reply" || !isObject(b.reply) || typeof b.reply.id !== "string" || !b.reply.id.trim() || b.reply.id !== b.reply.id.trim() || typeof b.reply.title !== "string" || !b.reply.title.trim() || b.reply.title.length > 20) throw new Error("Each Reply Button requires type=reply and reply.id/reply.title (title max 20 characters).");
+    if (content.header !== undefined && (!isObject(content.header) || !["text","image","video","document"].includes(content.header.type) || (content.header.type === "text" && (typeof content.header.text !== "string" || content.header.text.length > 60)))) throw new Error("Invalid Reply Buttons header.");
+  } else if (subtype === "list") {
+    if (typeof action.button !== "string" || !action.button.trim() || action.button.length > 20 || !Array.isArray(action.sections) || action.sections.length < 1 || action.sections.length > 10) throw new Error("List Messages require action.button (max 20 characters) and 1-10 sections.");
+    let count = 0;
+    for (const s of action.sections) {
+      if (!isObject(s) || !Array.isArray(s.rows) || !s.rows.length || (s.title !== undefined && (typeof s.title !== "string" || s.title.length > 24))) throw new Error("Each List Message section requires rows; section title max 24 characters.");
+      count += s.rows.length;
+      for (const row of s.rows) if (!isObject(row) || typeof row.id !== "string" || !row.id.trim() || typeof row.title !== "string" || !row.title.trim() || row.title.length > 24 || (row.description !== undefined && (typeof row.description !== "string" || row.description.length > 72))) throw new Error("Each List Message row requires id/title (title max 24; description max 72 characters).");
+    }
+    if (count > 10) throw new Error("List Messages support a maximum of 10 rows in total.");
+    if (content.header !== undefined && (!isObject(content.header) || content.header.type !== "text" || typeof content.header.text !== "string" || content.header.text.length > 60)) throw new Error("List Message header must be text and at most 60 characters.");
+  } else if (subtype === "product") {
+    if (typeof action.catalog_id !== "string" || !action.catalog_id.trim() || typeof action.product_retailer_id !== "string" || !action.product_retailer_id.trim()) throw new Error("Single Product requires action.catalog_id and action.product_retailer_id.");
+  } else if (subtype === "product_list") {
+    if (typeof action.catalog_id !== "string" || !action.catalog_id.trim() || !Array.isArray(action.sections) || !action.sections.length) throw new Error("Multi Product requires action.catalog_id and at least one section.");
+    if (!isObject(content.header) || content.header.type !== "text" || typeof content.header.text !== "string" || !content.header.text.trim()) throw new Error("Multi Product requires a text header.");
+    let count = 0;
+    for (const s of action.sections) {
+      if (!isObject(s) || !Array.isArray(s.product_items) || !s.product_items.length) throw new Error("Each Multi Product section requires product_items.");
+      count += s.product_items.length;
+      for (const item of s.product_items) if (!isObject(item) || typeof item.product_retailer_id !== "string" || !item.product_retailer_id.trim()) throw new Error("Each Multi Product item requires product_retailer_id.");
+    }
+    if (count > 30) throw new Error("Multi Product supports a maximum of 30 products.");
+  } else if (subtype === "flow") {
+    if (action.name !== "flow" || !isObject(action.parameters)) throw new Error("WhatsApp Flows requires action.name=flow and action.parameters.");
+    const p = action.parameters;
+    if (typeof p.flow_message_version !== "string" || !p.flow_message_version || typeof p.flow_cta !== "string" || !p.flow_cta.trim() || (!(typeof p.flow_id === "string" && p.flow_id.trim()) && !(typeof p.flow_name === "string" && p.flow_name.trim()))) throw new Error("WhatsApp Flows requires flow_message_version, flow_cta, and flow_id or flow_name.");
+  }
+}
+
 function buildMessage(body: Record<string, any>) {
   const type = body.action === "send_text" ? "text" : body.type;
   if (!allowedTypes.includes(type)) throw new Error("Unsupported WhatsApp message type.");
@@ -97,9 +141,7 @@ function buildMessage(body: Record<string, any>) {
     if (type === "template" && (typeof content.name !== "string" || !isObject(content.language))) {
       throw new Error("Template requires name and language.");
     }
-    if (type === "interactive" && (!content.type || !isObject(content.action))) {
-      throw new Error("Interactive requires type and action.");
-    }
+    if (type === "interactive") validateInteractive(content);
   }
   return { type, content };
 }
@@ -172,7 +214,7 @@ async function sendMessage(db: ReturnType<typeof admin>, body: Record<string, an
   const metaMessageId = typeof result?.messages?.[0]?.id === "string" ? result.messages[0].id : null;
   const { data: saved, error: saveError } = await db.from("whatsapp_messages").update({
     meta_message_id: metaMessageId, status: "accepted",
-    meta_payload: { send_state: "accepted", type, meta_response: result },
+    meta_payload: { send_state: "accepted", type, request_payload: payload, meta_response: result },
     updated_at: new Date().toISOString(),
   }).eq("id", initial.data.id).select("id,meta_message_id,status,created_at").single();
   if (saveError) throw saveError;
@@ -210,7 +252,7 @@ Deno.serve(async (req: Request) => {
 
       if (action === "messages") {
         let query = db.from("whatsapp_messages")
-          .select("id,contact_id,meta_message_id,from_number,to_number,direction,message_type,text_body,status,message_timestamp,status_timestamp,media_id,idempotency_key,created_at,updated_at")
+          .select("id,contact_id,meta_message_id,from_number,to_number,direction,message_type,text_body,status,message_timestamp,status_timestamp,media_id,meta_payload,idempotency_key,created_at,updated_at")
           .order("message_timestamp", { ascending: false, nullsFirst: false }).range(offset, offset + limit - 1);
         const id = url.searchParams.get("id");
         if (id) query = query.eq("id", id);
