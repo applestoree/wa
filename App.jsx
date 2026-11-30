@@ -282,14 +282,14 @@ const fetchMessagesFromEdge = async ({ limit = 50, offset = 0, contactId = null 
   };
 };
 
-const sendTextToEdge = async ({ to, text, idempotencyKey }) => {
+const sendPayloadToEdge = async ({ to, type, payload, idempotencyKey }) => {
   const response = await fetch(EDGE_FUNCTION_URL, {
     method: 'POST',
     headers: API_HEADERS,
     body: JSON.stringify({
-      action: 'send_text',
+      action: type === 'text' ? 'send_text' : 'send_message',
       to,
-      text,
+      ...(type === 'text' ? { text: payload.body } : { type, payload }),
       idempotency_key: idempotencyKey
     })
   });
@@ -303,6 +303,9 @@ const sendTextToEdge = async ({ to, text, idempotencyKey }) => {
   }
   return result;
 };
+
+const sendTextToEdge = ({ to, text, idempotencyKey }) =>
+  sendPayloadToEdge({ to, type: 'text', payload: { body: text }, idempotencyKey });
 
 const mergeRowsById = (currentRows, incomingRows, timestampFields = ['updated_at', 'message_timestamp', 'created_at']) => {
   const rows = new Map((currentRows || []).map((row) => [row.id, row]));
@@ -599,6 +602,82 @@ const ChatsPage = ({
   );
 };
 
+const InteractiveMessageRenderer = ({ message }) => {
+  const payload = message?.meta_payload || {};
+  const request = payload.request_payload || {};
+  const interactive = request.interactive || payload.interactive || {};
+  const subtype = interactive.type || 'interactive';
+  const action = interactive.action || {};
+  const normalizedReply = payload?._normalized?.interactive_reply;
+
+  if (normalizedReply) {
+    const replyTitle = normalizedReply.title || normalizedReply.response_json || normalizedReply.id || 'Balasan interaktif';
+    return (
+      <div className="mt-2 rounded-lg border border-cyan-200 bg-cyan-50 px-3 py-2 text-xs text-cyan-900">
+        <p className="font-semibold">Balasan interaktif</p>
+        <p className="mt-1 break-words">{typeof replyTitle === 'string' ? replyTitle : JSON.stringify(replyTitle)}</p>
+        {normalizedReply.id && <p className="mt-1 text-[10px] text-cyan-700">ID: {normalizedReply.id}</p>}
+      </div>
+    );
+  }
+
+  if (!interactive || !Object.keys(interactive).length) {
+    return (
+      <div className="mt-1 rounded-lg border border-cyan-100 bg-cyan-50 px-2.5 py-2 text-[11px] text-cyan-800">
+        Detail pesan interaktif tidak tersedia pada payload pesan.
+      </div>
+    );
+  }
+
+  const buttons = Array.isArray(action.buttons) ? action.buttons : [];
+  const sections = Array.isArray(action.sections) ? action.sections : [];
+  const rows = sections.flatMap((section) => Array.isArray(section.rows) ? section.rows : []);
+  const products = sections.flatMap((section) => Array.isArray(section.product_items) ? section.product_items : []);
+
+  return (
+    <div className="mt-2 rounded-lg border border-cyan-100 bg-white/80 p-2.5">
+      <p className="text-[10px] font-bold uppercase tracking-wide text-cyan-800">
+        {({ button: 'Reply Buttons', list: 'List Messages', product: 'Single Product', product_list: 'Multi Product', flow: 'WhatsApp Flow' })[subtype] || subtype}
+      </p>
+      {interactive.header?.text && <p className="mt-1 text-xs font-semibold">{interactive.header.text}</p>}
+      {interactive.body?.text && <p className="mt-1 whitespace-pre-wrap break-words text-xs">{interactive.body.text}</p>}
+      {buttons.length > 0 && (
+        <div className="mt-2 flex flex-wrap gap-1.5">
+          {buttons.map((button, index) => (
+            <span key={button?.reply?.id || index} className="rounded-full border border-cyan-200 bg-cyan-50 px-2.5 py-1 text-[11px] text-cyan-900">
+              {button?.reply?.title || 'Tombol'}
+            </span>
+          ))}
+        </div>
+      )}
+      {rows.length > 0 && (
+        <div className="mt-2 space-y-1">
+          {rows.map((row, index) => (
+            <div key={row?.id || index} className="rounded-md bg-gray-50 px-2 py-1.5">
+              <p className="text-xs font-medium">{row?.title || 'Opsi'}</p>
+              {row?.description && <p className="text-[10px] text-gray-500">{row.description}</p>}
+            </div>
+          ))}
+        </div>
+      )}
+      {subtype === 'product' && (
+        <p className="mt-2 break-all text-[11px] text-gray-600">Produk: {action.product_retailer_id || '—'}</p>
+      )}
+      {products.length > 0 && (
+        <div className="mt-2 space-y-1">
+          {products.map((product, index) => (
+            <p key={product?.product_retailer_id || index} className="rounded-md bg-gray-50 px-2 py-1 text-[11px]">
+              Produk: {product?.product_retailer_id || '—'}
+            </p>
+          ))}
+        </div>
+      )}
+      {subtype === 'flow' && <p className="mt-2 text-[11px] text-gray-600">Flow: {action.parameters?.flow_name || action.parameters?.flow_id || 'Flow interaktif'}</p>}
+      {interactive.footer?.text && <p className="mt-2 text-[10px] text-gray-500">{interactive.footer.text}</p>}
+    </div>
+  );
+};
+
 // ============================================================================
 // 6. PAGE B — CHAT DETAIL COMPONENT
 // ============================================================================
@@ -615,11 +694,28 @@ const ChatDetailPage = ({
   onSendMessage,
   isSending,
   pendingSendAttempt,
-  onPendingSendAttemptChange
+  onPendingSendAttemptChange,
+  onSendInteractive
 }) => {
   const bottomRef = useRef(null);
   const initialScrollDone = useRef(false);
   const [draft, setDraft] = useState('');
+  const [composerType, setComposerType] = useState('text');
+  const [interactiveSubtype, setInteractiveSubtype] = useState('button');
+  const [interactiveBody, setInteractiveBody] = useState('');
+  const [interactiveHeader, setInteractiveHeader] = useState('');
+  const [interactiveFooter, setInteractiveFooter] = useState('');
+  const [buttonItemsJson, setButtonItemsJson] = useState('[{"type":"reply","reply":{"id":"option_1","title":"Ya"}}]');
+  const [listSectionsJson, setListSectionsJson] = useState('[{"title":"Pilihan","rows":[{"id":"option_1","title":"Pilihan 1","description":"Deskripsi pilihan"}]}]');
+  const [catalogId, setCatalogId] = useState('');
+  const [productRetailerId, setProductRetailerId] = useState('');
+  const [productSectionsJson, setProductSectionsJson] = useState('[{"title":"Produk","product_items":[{"product_retailer_id":"SKU-001"}]}]');
+  const [flowId, setFlowId] = useState('');
+  const [flowName, setFlowName] = useState('');
+  const [flowMessageVersion, setFlowMessageVersion] = useState('3');
+  const [flowCta, setFlowCta] = useState('Mulai');
+  const [interactiveSendError, setInteractiveSendError] = useState(null);
+  const interactiveAttemptRef = useRef(null);
   const [sendError, setSendError] = useState(null);
   const [sendNotice, setSendNotice] = useState(null);
   const sendAttemptRef = useRef(null);
@@ -663,6 +759,90 @@ const ChatDetailPage = ({
         onPendingSendAttemptChange?.(null);
       }
       setSendError(result?.error || "Pesan belum berhasil dikirim.");
+    }
+  };
+
+  const handleSendInteractive = async (event) => {
+    event.preventDefault();
+    if (isSending || !onSendInteractive) return;
+
+    const idempotencyKey = interactiveAttemptRef.current?.key || (
+      typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `wa-interactive-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    );
+
+    try {
+      let interactive;
+      if (interactiveSubtype === 'button') {
+        const buttons = JSON.parse(buttonItemsJson);
+        interactive = {
+          type: 'button',
+          body: { text: interactiveBody.trim() },
+          action: { buttons }
+        };
+        if (interactiveHeader.trim()) interactive.header = { type: 'text', text: interactiveHeader.trim() };
+      } else if (interactiveSubtype === 'list') {
+        interactive = {
+          type: 'list',
+          body: { text: interactiveBody.trim() },
+          action: { button: 'Pilih', sections: JSON.parse(listSectionsJson) }
+        };
+        if (interactiveHeader.trim()) interactive.header = { type: 'text', text: interactiveHeader.trim() };
+      } else if (interactiveSubtype === 'product') {
+        interactive = {
+          type: 'product',
+          action: { catalog_id: catalogId.trim(), product_retailer_id: productRetailerId.trim() }
+        };
+        if (interactiveBody.trim()) interactive.body = { text: interactiveBody.trim() };
+      } else if (interactiveSubtype === 'product_list') {
+        interactive = {
+          type: 'product_list',
+          header: { type: 'text', text: interactiveHeader.trim() },
+          body: { text: interactiveBody.trim() },
+          action: { catalog_id: catalogId.trim(), sections: JSON.parse(productSectionsJson) }
+        };
+      } else {
+        const parameters = {
+          flow_message_version: flowMessageVersion.trim(),
+          flow_cta: flowCta.trim()
+        };
+        if (flowId.trim()) parameters.flow_id = flowId.trim();
+        if (flowName.trim()) parameters.flow_name = flowName.trim();
+        interactive = {
+          type: 'flow',
+          action: { name: 'flow', parameters }
+        };
+        if (interactiveBody.trim()) interactive.body = { text: interactiveBody.trim() };
+      }
+
+      if (interactiveFooter.trim()) interactive.footer = { text: interactiveFooter.trim() };
+      const payload = { type: 'interactive', payload: interactive };
+      const fingerprint = JSON.stringify(payload);
+      if (interactiveAttemptRef.current && interactiveAttemptRef.current.fingerprint !== fingerprint) {
+        setInteractiveSendError('Pengiriman sebelumnya belum dapat dipastikan. Kirim ulang payload yang sama terlebih dahulu.');
+        return;
+      }
+
+      interactiveAttemptRef.current = { key: idempotencyKey, fingerprint };
+      setInteractiveSendError(null);
+      const result = await onSendInteractive(payload, idempotencyKey);
+      if (result?.ok) {
+        interactiveAttemptRef.current = null;
+        setInteractiveBody('');
+        setInteractiveHeader('');
+        setInteractiveFooter('');
+        setInteractiveSendError(result.replayed
+          ? 'Permintaan sebelumnya sudah tercatat. Tidak ada pesan duplikat yang dikirim.'
+          : null);
+      } else {
+        if (result?.retryable === false) interactiveAttemptRef.current = null;
+        setInteractiveSendError(result?.error || 'Pesan interaktif belum berhasil dikirim.');
+      }
+    } catch (error) {
+      setInteractiveSendError(error instanceof SyntaxError
+        ? 'Format JSON tombol, daftar, atau produk tidak valid.'
+        : (error.message || 'Payload pesan interaktif tidak valid.'));
     }
   };
 
@@ -782,6 +962,9 @@ const ChatDetailPage = ({
                         <MediaPlaceholder type={msgType} mediaId={msg.media_id} />
                       )}
 
+                      {/* Detail pesan interaktif dari meta_payload */}
+                      {msgType === 'interactive' && <InteractiveMessageRenderer message={msg} />}
+
                       {/* Isi Teks Pesan */}
                       {msg.text_body ? (
                         <p className="text-[14px] leading-relaxed whitespace-pre-wrap break-words">
@@ -825,7 +1008,64 @@ const ChatDetailPage = ({
       </div>
 
       {/* Message Composer */}
-      <form onSubmit={handleSend} className="mt-4 pt-2 sticky bottom-0 bg-[#efeae2]/95 backdrop-blur-xs">
+      <div className="mt-4 pt-2 sticky bottom-0 bg-[#efeae2]/95 backdrop-blur-xs">
+        <div className="mb-2 flex gap-2">
+          <button type="button" onClick={() => setComposerType('text')} className={`flex-1 rounded-full px-3 py-2 text-xs font-semibold ${composerType === 'text' ? 'bg-[#008069] text-white' : 'border border-gray-200 bg-white text-gray-600'}`}>Teks</button>
+          <button type="button" onClick={() => setComposerType('interactive')} className={`flex-1 rounded-full px-3 py-2 text-xs font-semibold ${composerType === 'interactive' ? 'bg-[#008069] text-white' : 'border border-gray-200 bg-white text-gray-600'}`}>Interaktif</button>
+        </div>
+
+        {composerType === 'interactive' ? (
+          <form onSubmit={handleSendInteractive} className="space-y-2 rounded-2xl border border-gray-200 bg-white p-3 shadow-xs">
+            <label className="block text-[11px] font-semibold text-gray-600">Jenis pesan</label>
+            <select value={interactiveSubtype} onChange={(event) => setInteractiveSubtype(event.target.value)} className="w-full rounded-lg border border-gray-200 bg-white px-3 py-2 text-sm">
+              <option value="button">Reply Buttons (maks. 3)</option>
+              <option value="list">List Messages (maks. 10 opsi)</option>
+              <option value="product">Single Product</option>
+              <option value="product_list">Multi Product (maks. 30)</option>
+              <option value="flow">WhatsApp Flows</option>
+            </select>
+
+            {(interactiveSubtype === 'button' || interactiveSubtype === 'list' || interactiveSubtype === 'product_list') && (
+              <input value={interactiveHeader} onChange={(event) => setInteractiveHeader(event.target.value)} maxLength={60} placeholder={interactiveSubtype === 'product_list' ? 'Header wajib' : 'Header (opsional)'} className="w-full rounded-lg border border-gray-200 px-3 py-2 text-xs" />
+            )}
+            {interactiveSubtype !== 'product' && (
+              <textarea value={interactiveBody} onChange={(event) => setInteractiveBody(event.target.value)} maxLength={1024} rows={2} placeholder="Isi pesan / body (maks. 1024 karakter)" className="w-full resize-y rounded-lg border border-gray-200 px-3 py-2 text-xs" />
+            )}
+            {interactiveSubtype === 'button' && (
+              <textarea value={buttonItemsJson} onChange={(event) => setButtonItemsJson(event.target.value)} rows={4} placeholder="JSON buttons" className="w-full resize-y rounded-lg border border-gray-200 px-3 py-2 font-mono text-[10px]" />
+            )}
+            {interactiveSubtype === 'list' && (
+              <textarea value={listSectionsJson} onChange={(event) => setListSectionsJson(event.target.value)} rows={5} placeholder="JSON sections dan rows" className="w-full resize-y rounded-lg border border-gray-200 px-3 py-2 font-mono text-[10px]" />
+            )}
+            {(interactiveSubtype === 'product' || interactiveSubtype === 'product_list') && (
+              <>
+                <input value={catalogId} onChange={(event) => setCatalogId(event.target.value)} placeholder="Catalog ID" className="w-full rounded-lg border border-gray-200 px-3 py-2 text-xs" />
+                {interactiveSubtype === 'product' ? (
+                  <input value={productRetailerId} onChange={(event) => setProductRetailerId(event.target.value)} placeholder="Product Retailer ID / SKU" className="w-full rounded-lg border border-gray-200 px-3 py-2 text-xs" />
+                ) : (
+                  <textarea value={productSectionsJson} onChange={(event) => setProductSectionsJson(event.target.value)} rows={5} placeholder="JSON sections product_items" className="w-full resize-y rounded-lg border border-gray-200 px-3 py-2 font-mono text-[10px]" />
+                )}
+              </>
+            )}
+            {interactiveSubtype === 'flow' && (
+              <>
+                <input value={flowId} onChange={(event) => setFlowId(event.target.value)} placeholder="Flow ID (atau isi Flow Name)" className="w-full rounded-lg border border-gray-200 px-3 py-2 text-xs" />
+                <input value={flowName} onChange={(event) => setFlowName(event.target.value)} placeholder="Flow Name (opsional jika Flow ID diisi)" className="w-full rounded-lg border border-gray-200 px-3 py-2 text-xs" />
+                <div className="grid grid-cols-2 gap-2">
+                  <input value={flowMessageVersion} onChange={(event) => setFlowMessageVersion(event.target.value)} placeholder="Flow message version" className="min-w-0 rounded-lg border border-gray-200 px-3 py-2 text-xs" />
+                  <input value={flowCta} onChange={(event) => setFlowCta(event.target.value)} placeholder="Flow CTA" className="min-w-0 rounded-lg border border-gray-200 px-3 py-2 text-xs" />
+                </div>
+              </>
+            )}
+            <input value={interactiveFooter} onChange={(event) => setInteractiveFooter(event.target.value)} maxLength={60} placeholder="Footer (opsional, maks. 60 karakter)" className="w-full rounded-lg border border-gray-200 px-3 py-2 text-xs" />
+            {interactiveSendError && <div role="alert" className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800">{interactiveSendError}</div>}
+            <button type="submit" disabled={isSending || (!!interactiveAttemptRef.current && !interactiveSendError)} className="w-full rounded-full bg-[#008069] px-4 py-2.5 text-xs font-semibold text-white disabled:opacity-40">
+              {isSending ? 'Mengirim...' : 'Kirim Pesan Interaktif'}
+            </button>
+            <p className="text-[10px] text-gray-500">Struktur tombol, rows, dan product_items diisi sebagai JSON sesuai format WhatsApp Cloud API.</p>
+          </form>
+        ) : (
+        <form onSubmit={handleSend}>
         {sendError && (
           <div role="alert" className="mb-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
             {sendError}
@@ -863,8 +1103,9 @@ const ChatDetailPage = ({
           </button>
         </div>
         <p className="px-2 pt-1 text-[10px] text-gray-500">Enter untuk mengirim · Shift+Enter untuk baris baru · Maks. 4096 karakter</p>
-      </form>
-    </div>
+        </form>
+        )}
+      </div>
   );
 };
 
@@ -1268,6 +1509,39 @@ export default function App() {
         error: isUncertain
           ? "Status pengiriman belum dapat dipastikan. Kirim ulang teks yang sama untuk memeriksa permintaan dengan idempotency key yang sama; jangan membuat pesan baru sebelum statusnya jelas."
           : (error.message || "Pesan gagal dikirim.")
+      };
+    } finally {
+      setIsSendingMessage(false);
+    }
+  }, [loadContactMessages, loadInitialData]);
+
+  const handleSendInteractive = useCallback(async (payload, idempotencyKey) => {
+    const contact = selectedContactRef.current;
+    if (!contact?.id) return { ok: false, retryable: false, error: "Tidak ada kontak yang sedang dibuka." };
+    const recipient = contact.phone_number || contact.wa_id;
+    if (!recipient) return { ok: false, retryable: false, error: "Nomor WhatsApp kontak tidak tersedia." };
+
+    setIsSendingMessage(true);
+    try {
+      const result = await sendPayloadToEdge({
+        to: recipient,
+        type: payload.type,
+        payload: payload.payload,
+        idempotencyKey
+      });
+      await Promise.allSettled([
+        loadContactMessages(contact.id, 0, false),
+        loadInitialData()
+      ]);
+      return { ok: true, replayed: !!result.replayed };
+    } catch (error) {
+      const isUncertain = !error.status || error.status >= 500;
+      return {
+        ok: false,
+        retryable: isUncertain,
+        error: isUncertain
+          ? "Status pengiriman belum dapat dipastikan. Kirim ulang payload yang sama dengan idempotency key yang sama."
+          : (error.message || "Pesan interaktif gagal dikirim.")
       };
     } finally {
       setIsSendingMessage(false);
@@ -1735,6 +2009,7 @@ export default function App() {
               messages={contactMessages}
               statusEventsMap={statusEventsMap}
               onSendMessage={handleSendText}
+              onSendInteractive={handleSendInteractive}
               isSending={isSendingMessage}
               pendingSendAttempt={pendingSendAttempts[selectedContact.id] || null}
               onPendingSendAttemptChange={(attempt) => setPendingSendAttempts((prev) => {
