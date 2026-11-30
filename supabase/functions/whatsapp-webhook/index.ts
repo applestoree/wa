@@ -136,17 +136,32 @@ async function persistMessage(db: ReturnType<typeof admin>, message: Record<stri
   const timestamp = unixTime(message.timestamp);
   const contactId = await upsertContact(db, message.from, profileName, timestamp);
   const type = typeof message.type === "string" ? message.type : "unknown";
+  const interactive = message.interactive && typeof message.interactive === "object" ? message.interactive : {};
+  let interactiveReply: Record<string, unknown> | null = null;
+  let normalizedText: string | null = type === "text" && typeof message.text?.body === "string" ? message.text.body.slice(0, 10000) : null;
+  if (interactive.button_reply && typeof interactive.button_reply === "object") {
+    interactiveReply = { subtype: "button_reply", id: interactive.button_reply.id ?? null, title: interactive.button_reply.title ?? null };
+    normalizedText = typeof interactive.button_reply.title === "string" ? interactive.button_reply.title.slice(0, 10000) : normalizedText;
+  } else if (interactive.list_reply && typeof interactive.list_reply === "object") {
+    interactiveReply = { subtype: "list_reply", id: interactive.list_reply.id ?? null, title: interactive.list_reply.title ?? null, description: interactive.list_reply.description ?? null };
+    normalizedText = typeof interactive.list_reply.title === "string" ? interactive.list_reply.title.slice(0, 10000) : normalizedText;
+  } else if (interactive.nfm_reply && typeof interactive.nfm_reply === "object") {
+    let responseJson: unknown = interactive.nfm_reply.response_json ?? null;
+    if (typeof responseJson === "string") { try { responseJson = JSON.parse(responseJson); } catch { /* keep raw response */ } }
+    interactiveReply = { subtype: "nfm_reply", name: interactive.nfm_reply.name ?? null, response_json: responseJson };
+    normalizedText = typeof interactive.nfm_reply.response_json === "string" ? interactive.nfm_reply.response_json.slice(0, 10000) : normalizedText;
+  }
   const row = {
     contact_id: contactId,
     meta_message_id: message.id,
     from_number: message.from,
     direction: "inbound",
     message_type: type,
-    text_body: type === "text" && typeof message.text?.body === "string" ? message.text.body.slice(0, 10000) : null,
+    text_body: normalizedText,
     status: "received",
     message_timestamp: timestamp,
     media_id: mediaId(message),
-    meta_payload: message,
+    meta_payload: interactiveReply ? { ...message, _normalized: { interactive_reply: interactiveReply } } : message,
     updated_at: new Date().toISOString(),
   };
   const { error } = await db.from("whatsapp_messages").insert(row);
