@@ -406,7 +406,7 @@ const MediaPlaceholder = ({ type, mediaId }) => {
       <div className="min-w-0 flex-1">
         <p className="text-xs font-semibold truncate">{config.label}</p>
         <p className="text-[11px] opacity-75 truncate">
-          {mediaId ? `Media ID: ${mediaId}` : "URL media tidak tersedia (Read-Only)"}
+          {mediaId ? `Media ID: ${mediaId}` : "URL media tidak tersedia"}
         </p>
       </div>
     </div>
@@ -619,20 +619,43 @@ const ChatDetailPage = ({
   const initialScrollDone = useRef(false);
   const [draft, setDraft] = useState('');
   const [sendError, setSendError] = useState(null);
+  const [sendNotice, setSendNotice] = useState(null);
+  const sendAttemptRef = useRef(null);
 
   useEffect(() => {
     setDraft('');
     setSendError(null);
+    setSendNotice(null);
+    sendAttemptRef.current = null;
   }, [contact?.id]);
 
   const handleSend = async (event) => {
     event.preventDefault();
     const text = draft.trim();
     if (!text || isSending) return;
+    if (sendAttemptRef.current && sendAttemptRef.current.text !== text) {
+      setSendError("Pengiriman sebelumnya belum dapat dipastikan. Kirim ulang teks yang sama untuk memeriksa hasilnya; jangan ubah isi pesan terlebih dahulu.");
+      return;
+    }
     setSendError(null);
-    const result = await onSendMessage(text);
-    if (result?.ok) setDraft('');
-    else setSendError(result?.error || "Pesan belum berhasil dikirim.");
+    setSendNotice(null);
+    const idempotencyKey = sendAttemptRef.current?.key || (
+      typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `wa-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    );
+    sendAttemptRef.current = { text, key: idempotencyKey };
+    const result = await onSendMessage(text, idempotencyKey);
+    if (result?.ok) {
+      setDraft('');
+      setSendNotice(result.replayed
+        ? "Permintaan sebelumnya sudah tercatat. Tidak ada pesan duplikat yang dikirim."
+        : null);
+      sendAttemptRef.current = null;
+    } else {
+      if (result?.retryable === false) sendAttemptRef.current = null;
+      setSendError(result?.error || "Pesan belum berhasil dikirim.");
+    }
   };
 
   // Urutkan pesan berdasarkan message_timestamp secara kronologis (lama -> baru)
@@ -800,6 +823,11 @@ const ChatDetailPage = ({
             {sendError}
           </div>
         )}
+        {sendNotice && (
+          <div role="status" className="mb-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px] text-emerald-800">
+            {sendNotice}
+          </div>
+        )}
         <div className="flex items-end gap-2 rounded-2xl border border-gray-200 bg-white p-2 shadow-xs">
           <textarea
             value={draft}
@@ -815,7 +843,7 @@ const ChatDetailPage = ({
             placeholder="Ketik pesan..."
             aria-label="Tulis pesan WhatsApp"
             className="max-h-28 min-h-10 flex-1 resize-y bg-transparent px-2 py-2 text-sm text-gray-900 outline-none placeholder:text-gray-400"
-            disabled={isSending}
+            disabled={isSending || !!sendAttemptRef.current}
           />
           <button
             type="submit"
@@ -1146,7 +1174,7 @@ export default function App() {
         });
       }
     } catch (err) {
-      if (!append) {
+      if (!append && requestId === detailRequestRef.current && selectedContactRef.current?.id === contactId) {
         setDetailError(err.message || "Gagal memuat pesan kontak.");
       }
     } finally {
@@ -1176,29 +1204,27 @@ export default function App() {
     }
   }, [loadingMoreContacts, hasMoreContacts, contactOffset]);
 
-  const handleSendText = useCallback(async (text) => {
+  const handleSendText = useCallback(async (text, idempotencyKey) => {
     const contact = selectedContactRef.current;
-    if (!contact?.id) return { ok: false, error: "Tidak ada kontak yang sedang dibuka." };
+    if (!contact?.id) return { ok: false, retryable: false, error: "Tidak ada kontak yang sedang dibuka." };
     const recipient = contact.phone_number || contact.wa_id;
-    if (!recipient) return { ok: false, error: "Nomor WhatsApp kontak tidak tersedia." };
+    if (!recipient) return { ok: false, retryable: false, error: "Nomor WhatsApp kontak tidak tersedia." };
 
     setIsSendingMessage(true);
     try {
-      const idempotencyKey = typeof crypto !== 'undefined' && crypto.randomUUID
-        ? crypto.randomUUID()
-        : `wa-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-      await sendTextToEdge({ to: recipient, text, idempotencyKey });
-      await Promise.all([
+      const result = await sendTextToEdge({ to: recipient, text, idempotencyKey });
+      await Promise.allSettled([
         loadContactMessages(contact.id, 0, false),
         loadInitialData()
       ]);
-      return { ok: true };
+      return { ok: true, replayed: !!result.replayed };
     } catch (error) {
       const isUncertain = !error.status || error.status >= 500;
       return {
         ok: false,
+        retryable: isUncertain,
         error: isUncertain
-          ? "Status pengiriman belum dapat dipastikan. Periksa percakapan dan status pesan sebelum mencoba mengirim ulang."
+          ? "Status pengiriman belum dapat dipastikan. Kirim ulang teks yang sama untuk memeriksa permintaan dengan idempotency key yang sama; jangan membuat pesan baru sebelum statusnya jelas."
           : (error.message || "Pesan gagal dikirim.")
       };
     } finally {
