@@ -1,3 +1,30 @@
+# WhatsApp — Gemini Canvas Application
+
+Repository: `applestoree/wa`  
+Default branch: `main`
+
+This repository contains the WhatsApp Gemini Canvas frontend requirement, Supabase Edge Function source, Supabase CLI configuration, and database migration artifacts.
+
+## Supabase reconstruction status
+
+- The three Edge Function source files are tracked and were synchronized with the currently deployed source during the 2026-12-01 audit.
+- The tracked Edge Function configuration sets `verify_jwt = false` for all three functions.
+- The database migration history in the connected project contains five versions, but only the final migration SQL is currently tracked here. Four historical SQL bodies remain unrecovered.
+- Therefore, **the repository is not yet a complete clean-database bootstrap source**. Do not treat the final read-only migration as a baseline schema migration.
+
+Before reconstructing an environment, read:
+- [Supabase reconstruction guide](docs/SUPABASE_RECONSTRUCTION.md)
+- [Supabase migration inventory](supabase/migrations/README.md)
+- [Supabase project assets](supabase/README.md)
+
+**Production boundary:** repository documentation and source edits do not apply migrations, deploy Edge Functions, or modify the active Supabase project. Never commit secret values or production data.
+
+---
+
+## Original application requirement
+
+The requirement text below is retained as the application's functional reference. Its historical function-version labels describe the earlier requirement snapshot; use the current tracked source and reconstruction guide for the repository's audited source state.
+
 REQUIREMENT FINAL — WHATSAPP GEMINI CANVAS APPLICATION
 
 Versi: 1.1
