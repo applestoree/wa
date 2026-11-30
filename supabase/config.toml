@@ -1,0 +1,12 @@
+# Supabase CLI configuration for the deployed Edge Functions.
+# All three functions are deployed with verify_jwt=false in Supabase.
+# Keep secrets in Supabase Secrets; never commit credentials here.
+
+[functions.whatsapp-api-request-mcp]
+verify_jwt = false
+
+[functions.whatsapp-webhook]
+verify_jwt = false
+
+[functions.whatsapp-messages]
+verify_jwt = false
