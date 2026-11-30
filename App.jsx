@@ -33,8 +33,8 @@ import {
 const SUPABASE_URL = "https://kvqukqlyzhokwmkyntad.supabase.co";
 const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_814_KiLbAIS9at8ni-fnlg_SdSlrdfd";
 const EDGE_FUNCTION_URL = `${SUPABASE_URL}/functions/v1/whatsapp-messages`;
-const SUPABASE_CDN_URL = "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js";
-const APP_VERSION = "1.0.1-readonly";
+const SUPABASE_CDN_URL = "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.57.0/dist/umd/supabase.min.js";
+const APP_VERSION = "1.0.2";
 
 const API_HEADERS = {
   apikey: SUPABASE_PUBLISHABLE_KEY,
@@ -61,8 +61,19 @@ const getSupabaseClient = async () => {
     supabaseLoadPromise = new Promise((resolve, reject) => {
       const existingScript = document.querySelector(`script[src="${SUPABASE_CDN_URL}"]`);
       if (existingScript) {
-        existingScript.addEventListener('load', () => resolve(window.supabase));
-        existingScript.addEventListener('error', () => reject(new Error("Gagal memuat SDK Supabase dari CDN")));
+        if (window.supabase && typeof window.supabase.createClient === 'function') {
+          resolve(window.supabase);
+          return;
+        }
+        if (existingScript.dataset.loaded === 'true') {
+          reject(new Error("Supabase SDK gagal diinisialisasi setelah script dimuat"));
+          return;
+        }
+        existingScript.addEventListener('load', () => {
+          if (window.supabase && typeof window.supabase.createClient === 'function') resolve(window.supabase);
+          else reject(new Error("Supabase SDK tidak ditemukan setelah script dimuat"));
+        }, { once: true });
+        existingScript.addEventListener('error', () => reject(new Error("Gagal memuat SDK Supabase dari CDN")), { once: true });
         return;
       }
 
@@ -70,14 +81,15 @@ const getSupabaseClient = async () => {
       script.src = SUPABASE_CDN_URL;
       script.async = true;
       script.onload = () => {
-        if (window.supabase && typeof window.supabase.createClient === 'function') {
-          resolve(window.supabase);
-        } else {
-          reject(new Error("Supabase SDK tidak ditemukan setelah script dimuat"));
-        }
+        script.dataset.loaded = 'true';
+        if (window.supabase && typeof window.supabase.createClient === 'function') resolve(window.supabase);
+        else reject(new Error("Supabase SDK tidak ditemukan setelah script dimuat"));
       };
       script.onerror = () => reject(new Error("Gagal mengunduh Supabase SDK dari CDN"));
       document.head.appendChild(script);
+    }).catch((error) => {
+      supabaseLoadPromise = null;
+      throw error;
     });
   }
 
@@ -207,7 +219,7 @@ const getMessagePreviewText = (msg) => {
 };
 
 // ============================================================================
-// 3. API HELPERS (STRICTLY GET & SELECT READ-ONLY)
+// 3. API HELPERS (SUPABASE EDGE FUNCTION)
 // ============================================================================
 const checkEdgeHealth = async () => {
   const start = performance.now();
@@ -268,6 +280,51 @@ const fetchMessagesFromEdge = async ({ limit = 50, offset = 0, contactId = null 
     limit: json?.limit ?? safeLimit,
     offset: json?.offset ?? safeOffset
   };
+};
+
+const sendTextToEdge = async ({ to, text, idempotencyKey }) => {
+  const response = await fetch(EDGE_FUNCTION_URL, {
+    method: 'POST',
+    headers: API_HEADERS,
+    body: JSON.stringify({
+      action: 'send_text',
+      to,
+      text,
+      idempotency_key: idempotencyKey
+    })
+  });
+
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(result?.error || `Gagal mengirim pesan (HTTP ${response.status})`);
+    error.status = response.status;
+    error.details = result?.details;
+    throw error;
+  }
+  return result;
+};
+
+const mergeRowsById = (currentRows, incomingRows, timestampFields = ['updated_at', 'message_timestamp', 'created_at']) => {
+  const rows = new Map((currentRows || []).map((row) => [row.id, row]));
+  (incomingRows || []).forEach((incoming) => {
+    if (!incoming?.id) return;
+    const current = rows.get(incoming.id);
+    if (!current) {
+      rows.set(incoming.id, incoming);
+      return;
+    }
+    const getTimestamp = (row) => {
+      for (const field of timestampFields) {
+        const value = row?.[field] ? new Date(row[field]).getTime() : NaN;
+        if (Number.isFinite(value)) return value;
+      }
+      return 0;
+    };
+    rows.set(incoming.id, getTimestamp(incoming) >= getTimestamp(current)
+      ? { ...current, ...incoming }
+      : { ...incoming, ...current });
+  });
+  return Array.from(rows.values());
 };
 
 const fetchStatusEventsFromSupabase = async (metaMessageIds = []) => {
@@ -349,7 +406,7 @@ const MediaPlaceholder = ({ type, mediaId }) => {
       <div className="min-w-0 flex-1">
         <p className="text-xs font-semibold truncate">{config.label}</p>
         <p className="text-[11px] opacity-75 truncate">
-          {mediaId ? `Media ID: ${mediaId}` : "URL media tidak tersedia (Read-Only)"}
+          {mediaId ? `Media ID: ${mediaId}` : "URL media tidak tersedia"}
         </p>
       </div>
     </div>
@@ -400,7 +457,10 @@ const ChatsPage = ({
   onRetry,
   onSelectContact,
   searchQuery,
-  setSearchQuery
+  setSearchQuery,
+  hasMoreContacts,
+  loadingMoreContacts,
+  onLoadMoreContacts
 }) => {
   const filteredConversations = useMemo(() => {
     if (!searchQuery.trim()) return conversations;
@@ -524,6 +584,17 @@ const ChatsPage = ({
           })}
         </div>
       )}
+      {hasMoreContacts && (
+        <div className="flex justify-center p-4">
+          <button
+            onClick={onLoadMoreContacts}
+            disabled={loadingMoreContacts}
+            className="px-4 py-2 rounded-full border border-gray-200 bg-white text-xs font-semibold text-[#008069] disabled:opacity-50"
+          >
+            {loadingMoreContacts ? "Memuat kontak..." : "Muat kontak lainnya"}
+          </button>
+        </div>
+      )}
     </div>
   );
 };
@@ -540,10 +611,60 @@ const ChatDetailPage = ({
   onRetry,
   hasMore,
   loadingMore,
-  onLoadMore
+  onLoadMore,
+  onSendMessage,
+  isSending,
+  pendingSendAttempt,
+  onPendingSendAttemptChange
 }) => {
   const bottomRef = useRef(null);
   const initialScrollDone = useRef(false);
+  const [draft, setDraft] = useState('');
+  const [sendError, setSendError] = useState(null);
+  const [sendNotice, setSendNotice] = useState(null);
+  const sendAttemptRef = useRef(null);
+
+  useEffect(() => {
+    setDraft(pendingSendAttempt?.text || '');
+    setSendError(null);
+    setSendNotice(null);
+    sendAttemptRef.current = pendingSendAttempt || null;
+  }, [contact?.id]);
+
+  const handleSend = async (event) => {
+    event.preventDefault();
+    const text = draft.trim();
+    if (!text || isSending) return;
+    if (sendAttemptRef.current && sendAttemptRef.current.text !== text) {
+      setSendError("Pengiriman sebelumnya belum dapat dipastikan. Kirim ulang teks yang sama untuk memeriksa hasilnya; jangan ubah isi pesan terlebih dahulu.");
+      return;
+    }
+    setSendError(null);
+    setSendNotice(null);
+    const idempotencyKey = sendAttemptRef.current?.key || (
+      typeof crypto !== 'undefined' && crypto.randomUUID
+        ? crypto.randomUUID()
+        : `wa-${Date.now()}-${Math.random().toString(36).slice(2)}`
+    );
+    const attempt = { text, key: idempotencyKey };
+    sendAttemptRef.current = attempt;
+    onPendingSendAttemptChange?.(attempt);
+    const result = await onSendMessage(text, idempotencyKey);
+    if (result?.ok) {
+      setDraft('');
+      setSendNotice(result.replayed
+        ? "Permintaan sebelumnya sudah tercatat. Tidak ada pesan duplikat yang dikirim."
+        : null);
+      sendAttemptRef.current = null;
+      onPendingSendAttemptChange?.(null);
+    } else {
+      if (result?.retryable === false) {
+        sendAttemptRef.current = null;
+        onPendingSendAttemptChange?.(null);
+      }
+      setSendError(result?.error || "Pesan belum berhasil dikirim.");
+    }
+  };
 
   // Urutkan pesan berdasarkan message_timestamp secara kronologis (lama -> baru)
   const sortedMessages = useMemo(() => {
@@ -632,7 +753,7 @@ const ChatDetailPage = ({
 
               // Gabungkan status dari tabel messages & status_events terbaru
               const latestEvent = msg.meta_message_id ? statusEventsMap[msg.meta_message_id] : null;
-              const resolvedStatus = latestEvent?.status || msg.status;
+              const resolvedStatus = msg.status || latestEvent?.status;
 
               const dateLabel = formatFullDate(msg.message_timestamp || msg.created_at);
               const showDateDivider = dateLabel !== lastDateLabel;
@@ -703,13 +824,46 @@ const ChatDetailPage = ({
         )}
       </div>
 
-      {/* Read-Only Notice Banner (Pengganti Input Pesan) */}
-      <div className="mt-4 pt-2 sticky bottom-0">
-        <div className="bg-white/95 backdrop-blur-xs border border-gray-200 rounded-xl px-3.5 py-2.5 flex items-center justify-center gap-2 text-xs text-gray-500 shadow-xs">
-          <ShieldCheck className="w-4 h-4 text-[#008069] shrink-0" />
-          <span>Mode Read-Only • Pengiriman pesan dinonaktifkan</span>
+      {/* Message Composer */}
+      <form onSubmit={handleSend} className="mt-4 pt-2 sticky bottom-0 bg-[#efeae2]/95 backdrop-blur-xs">
+        {sendError && (
+          <div role="alert" className="mb-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
+            {sendError}
+          </div>
+        )}
+        {sendNotice && (
+          <div role="status" className="mb-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px] text-emerald-800">
+            {sendNotice}
+          </div>
+        )}
+        <div className="flex items-end gap-2 rounded-2xl border border-gray-200 bg-white p-2 shadow-xs">
+          <textarea
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' && !event.shiftKey) {
+                event.preventDefault();
+                handleSend(event);
+              }
+            }}
+            rows={1}
+            maxLength={4096}
+            placeholder="Ketik pesan..."
+            aria-label="Tulis pesan WhatsApp"
+            className="max-h-28 min-h-10 flex-1 resize-y bg-transparent px-2 py-2 text-sm text-gray-900 outline-none placeholder:text-gray-400"
+            disabled={isSending || !!sendAttemptRef.current}
+          />
+          <button
+            type="submit"
+            disabled={!draft.trim() || draft.trim().length > 4096 || isSending}
+            aria-label="Kirim pesan"
+            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#008069] text-white transition-opacity disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {isSending ? <RefreshCw className="h-4 w-4 animate-spin" /> : <MessageSquare className="h-4 w-4" />}
+          </button>
         </div>
-      </div>
+        <p className="px-2 pt-1 text-[10px] text-gray-500">Enter untuk mengirim · Shift+Enter untuk baris baru · Maks. 4096 karakter</p>
+      </form>
     </div>
   );
 };
@@ -757,7 +911,7 @@ const SettingsPage = ({
         </div>
         <div className="min-w-0 flex-1">
           <h2 className="text-base font-bold text-gray-900">WhatsApp Monitor</h2>
-          <p className="text-xs text-gray-500">Read-Only Client • Gemini Canvas</p>
+          <p className="text-xs text-gray-500">WhatsApp Client • Gemini Canvas</p>
         </div>
         <span className="text-[11px] font-mono bg-gray-100 text-gray-700 px-2.5 py-1 rounded-md">
           v{APP_VERSION}
@@ -789,7 +943,7 @@ const SettingsPage = ({
               </div>
               <div className="min-w-0">
                 <p className="text-sm font-medium text-gray-900">Supabase Database</p>
-                <p className="text-xs text-gray-500 truncate">PostgreSQL (SELECT Only)</p>
+                <p className="text-xs text-gray-500 truncate">PostgreSQL • Data Source of Truth</p>
               </div>
             </div>
             {getStatusBadge(supabaseStatus.state)}
@@ -861,8 +1015,8 @@ const SettingsPage = ({
           <span>Kebijakan Aplikasi Frontend</span>
         </div>
         <ul className="text-xs text-gray-600 space-y-1.5 list-disc pl-4">
-          <li>Akses data bersifat <strong>READ-ONLY</strong> (GET & SELECT).</li>
-          <li>Operasi tulis (POST, PATCH, DELETE) dinonaktifkan sepenuhnya.</li>
+          <li>Supabase menjadi Source of Truth untuk kontak, pesan, dan status.</li>
+          <li>Pengiriman pesan teks dilakukan melalui Edge Function whatsapp-messages.</li>
           <li>Pembaruan pesan & status berjalan otomatis melalui Supabase Realtime.</li>
           <li>Konfigurasi backend dikelola secara terpusat dan tidak dapat diubah dari UI.</li>
         </ul>
@@ -882,6 +1036,9 @@ export default function App() {
 
   // Core Data States
   const [contacts, setContacts] = useState([]);
+  const [contactOffset, setContactOffset] = useState(0);
+  const [hasMoreContacts, setHasMoreContacts] = useState(false);
+  const [loadingMoreContacts, setLoadingMoreContacts] = useState(false);
   const [recentMessages, setRecentMessages] = useState([]);
   const [contactMessages, setContactMessages] = useState([]);
   const [statusEvents, setStatusEvents] = useState([]);
@@ -896,6 +1053,8 @@ export default function App() {
   const [initialError, setInitialError] = useState(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState(null);
+  const [isSendingMessage, setIsSendingMessage] = useState(false);
+  const [pendingSendAttempts, setPendingSendAttempts] = useState({});
 
   // Connection & Realtime Diagnostics States
   const [supabaseStatus, setSupabaseStatus] = useState({ state: 'checking', error: null });
@@ -905,6 +1064,9 @@ export default function App() {
 
   // Ref untuk mengakses selectedContact terbaru di dalam callback Realtime tanpa re-subscribe
   const selectedContactRef = useRef(null);
+  const detailRequestRef = useRef(0);
+  const deletedContactIdsRef = useRef(new Set());
+  const deletedMessageIdsRef = useRef(new Set());
   useEffect(() => {
     selectedContactRef.current = selectedContact;
   }, [selectedContact]);
@@ -952,14 +1114,23 @@ export default function App() {
         fetchMessagesFromEdge({ limit: 100, offset: 0 })
       ]);
 
-      setContacts(contactsRes.data);
-      setRecentMessages(messagesRes.data);
+      setContacts((prev) => mergeRowsById(
+        prev,
+        contactsRes.data.filter((row) => !deletedContactIdsRef.current.has(row.id)),
+        ['updated_at', 'created_at']
+      ));
+      setRecentMessages((prev) => mergeRowsById(
+        prev,
+        messagesRes.data.filter((row) => !deletedMessageIdsRef.current.has(row.id))
+      ));
+      setContactOffset(contactsRes.data.length);
+      setHasMoreContacts(contactsRes.data.length === contactsRes.limit);
       setEdgeStatus((prev) => ({ ...prev, state: 'connected', error: null }));
 
       const metaIds = messagesRes.data.map((m) => m.meta_message_id).filter(Boolean);
       try {
         const events = await fetchStatusEventsFromSupabase(metaIds);
-        setStatusEvents(events);
+        setStatusEvents((prev) => mergeRowsById(prev, events, ['status_timestamp', 'created_at']));
         setSupabaseStatus({ state: 'connected', error: null });
       } catch (sbErr) {
         setSupabaseStatus({ state: 'disconnected', error: sbErr.message });
@@ -977,6 +1148,7 @@ export default function App() {
   // --------------------------------------------------------------------------
   const loadContactMessages = useCallback(async (contactId, offset = 0, append = false) => {
     if (!contactId) return;
+    const requestId = ++detailRequestRef.current;
 
     if (append) {
       setLoadingMoreMessages(true);
@@ -989,12 +1161,16 @@ export default function App() {
       const limit = 50;
       const res = await fetchMessagesFromEdge({ limit, offset, contactId });
       const fetched = res.data;
+      if (requestId !== detailRequestRef.current || selectedContactRef.current?.id !== contactId) return;
 
       setHasMoreMessages(fetched.length === limit);
       setDetailOffset(offset + fetched.length);
 
       setContactMessages((prev) => {
-        if (!append) return fetched;
+        if (!append) return mergeRowsById(
+          prev.filter((message) => !deletedMessageIdsRef.current.has(message.id)),
+          fetched.filter((message) => !deletedMessageIdsRef.current.has(message.id))
+        );
         const existingIds = new Set(prev.map((m) => m.id));
         const uniqueOlder = fetched.filter((m) => !existingIds.has(m.id));
         return [...prev, ...uniqueOlder];
@@ -1010,14 +1186,63 @@ export default function App() {
         });
       }
     } catch (err) {
-      if (!append) {
+      if (!append && requestId === detailRequestRef.current && selectedContactRef.current?.id === contactId) {
         setDetailError(err.message || "Gagal memuat pesan kontak.");
       }
     } finally {
-      setDetailLoading(false);
-      setLoadingMoreMessages(false);
+      if (requestId === detailRequestRef.current) {
+        setDetailLoading(false);
+        setLoadingMoreMessages(false);
+      }
     }
   }, []);
+
+  const loadMoreContacts = useCallback(async () => {
+    if (loadingMoreContacts || !hasMoreContacts) return;
+    setLoadingMoreContacts(true);
+    try {
+      const res = await fetchContactsFromEdge(100, contactOffset);
+      setContacts((prev) => mergeRowsById(
+        prev,
+        res.data.filter((row) => !deletedContactIdsRef.current.has(row.id)),
+        ['updated_at', 'created_at']
+      ));
+      setContactOffset(contactOffset + res.data.length);
+      setHasMoreContacts(res.data.length === res.limit);
+    } catch (error) {
+      setInitialError(error.message || "Gagal memuat kontak tambahan.");
+    } finally {
+      setLoadingMoreContacts(false);
+    }
+  }, [loadingMoreContacts, hasMoreContacts, contactOffset]);
+
+  const handleSendText = useCallback(async (text, idempotencyKey) => {
+    const contact = selectedContactRef.current;
+    if (!contact?.id) return { ok: false, retryable: false, error: "Tidak ada kontak yang sedang dibuka." };
+    const recipient = contact.phone_number || contact.wa_id;
+    if (!recipient) return { ok: false, retryable: false, error: "Nomor WhatsApp kontak tidak tersedia." };
+
+    setIsSendingMessage(true);
+    try {
+      const result = await sendTextToEdge({ to: recipient, text, idempotencyKey });
+      await Promise.allSettled([
+        loadContactMessages(contact.id, 0, false),
+        loadInitialData()
+      ]);
+      return { ok: true, replayed: !!result.replayed };
+    } catch (error) {
+      const isUncertain = !error.status || error.status >= 500;
+      return {
+        ok: false,
+        retryable: isUncertain,
+        error: isUncertain
+          ? "Status pengiriman belum dapat dipastikan. Kirim ulang teks yang sama untuk memeriksa permintaan dengan idempotency key yang sama; jangan membuat pesan baru sebelum statusnya jelas."
+          : (error.message || "Pesan gagal dikirim.")
+      };
+    } finally {
+      setIsSendingMessage(false);
+    }
+  }, [loadContactMessages, loadInitialData]);
 
   // Trigger initial fetch & health check
   useEffect(() => {
@@ -1057,6 +1282,8 @@ export default function App() {
             { event: '*', schema: 'public', table: 'whatsapp_contact' },
             (payload) => {
               const { eventType, new: newRow, old: oldRow } = payload;
+              if (eventType === 'INSERT' && newRow) deletedContactIdsRef.current.delete(newRow.id);
+              if (eventType === 'DELETE' && oldRow) deletedContactIdsRef.current.add(oldRow.id);
 
               setContacts((prev) => {
                 if (eventType === 'INSERT' && newRow) {
@@ -1087,6 +1314,8 @@ export default function App() {
             { event: '*', schema: 'public', table: 'whatsapp_messages' },
             (payload) => {
               const { eventType, new: newRow, old: oldRow } = payload;
+              if (eventType === 'INSERT' && newRow) deletedMessageIdsRef.current.delete(newRow.id);
+              if (eventType === 'DELETE' && oldRow) deletedMessageIdsRef.current.add(oldRow.id);
 
               // Update global recentMessages untuk daftar percakapan
               setRecentMessages((prev) => {
@@ -1213,7 +1442,7 @@ export default function App() {
       const latestEvent = lastMessage?.meta_message_id
         ? statusEventsMap[lastMessage.meta_message_id]
         : null;
-      const effectiveStatus = latestEvent?.status || lastMessage?.status || null;
+      const effectiveStatus = lastMessage?.status || latestEvent?.status || null;
 
       const sortTimestamp = new Date(
         lastMessage?.message_timestamp ||
@@ -1241,9 +1470,9 @@ export default function App() {
   const isDetailView = activeTab === 'chats' && selectedContact !== null;
 
   return (
-    <div className="min-h-screen bg-gray-900 flex justify-center items-center select-none sm:p-4">
+    <div className="h-full min-h-0 w-full bg-gray-900 flex justify-center items-stretch select-none sm:p-4">
       {/* Mobile-First App Shell (Full height, no horizontal overflow) */}
-      <div className="w-full max-w-md h-screen sm:h-[844px] sm:max-h-[92vh] bg-white sm:rounded-[28px] sm:shadow-2xl sm:border sm:border-gray-800 flex flex-col overflow-hidden relative">
+      <div className="w-full max-w-[500px] h-full min-h-0 bg-white sm:rounded-[28px] sm:shadow-2xl sm:border sm:border-gray-800 flex flex-col overflow-hidden relative">
         
         {/* ================================================================
             FIXED TOP HEADER
@@ -1321,6 +1550,9 @@ export default function App() {
               onSelectContact={(contact) => setSelectedContact(contact)}
               searchQuery={searchQuery}
               setSearchQuery={setSearchQuery}
+              hasMoreContacts={hasMoreContacts}
+              loadingMoreContacts={loadingMoreContacts}
+              onLoadMoreContacts={loadMoreContacts}
             />
           )}
 
@@ -1329,6 +1561,15 @@ export default function App() {
               contact={selectedContact}
               messages={contactMessages}
               statusEventsMap={statusEventsMap}
+              onSendMessage={handleSendText}
+              isSending={isSendingMessage}
+              pendingSendAttempt={pendingSendAttempts[selectedContact.id] || null}
+              onPendingSendAttemptChange={(attempt) => setPendingSendAttempts((prev) => {
+                const next = { ...prev };
+                if (attempt) next[selectedContact.id] = attempt;
+                else delete next[selectedContact.id];
+                return next;
+              })}
               loading={detailLoading}
               error={detailError}
               onRetry={() => loadContactMessages(selectedContact.id, 0, false)}
